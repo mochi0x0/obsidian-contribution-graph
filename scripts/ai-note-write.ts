@@ -14,6 +14,7 @@ import {
 	AiEditReceipt,
 	AiNoteBackupMeta,
 	AiNoteError,
+	beforeNoteCommit,
 	aiEditSpoolPath,
 	DEFAULT_MAX_NOTE_BYTES,
 	evaluateWritePermission,
@@ -107,7 +108,7 @@ export class DiskStore implements AiNoteStore {
 			const afterDigest = hash(content);
 			let backupId: string | undefined;
 			if (commitContext) {
-				backupId = await this.spool.saveBackup({
+				backupId = await beforeNoteCommit(() => this.spool.saveBackup({
 					path: canonicalPath,
 					source: commitContext.source,
 					operation: commitContext.operation,
@@ -117,7 +118,7 @@ export class DiskStore implements AiNoteStore {
 					afterSha256: afterDigest,
 					beforeBytes: Buffer.byteLength(beforeSnapshot.content, "utf8"),
 					afterBytes: Buffer.byteLength(content, "utf8"),
-				}, beforeSnapshot.content);
+				}, beforeSnapshot.content));
 			}
 
 			await this.atomicWriteNote(target, content, async () => {

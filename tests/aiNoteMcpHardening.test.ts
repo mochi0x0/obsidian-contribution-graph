@@ -365,6 +365,13 @@ describe("Obsidian live bridge (Channel A)", () => {
 
 			// Once editor is clean, patch succeeds through Obsidian vault.process and records stats immediately
 			activeEditor = false;
+			const backup = vi.spyOn(spool, "saveBackup").mockRejectedValueOnce(new Error("磁盘已满"));
+			await expect(executeAiNoteCommand(input, "patch_note", {
+				path: "临床医学/外科学.md", beforeSha256: readRes.beforeSha256,
+				edits: [{ oldText: "原始段落", newText: "不能写入" }],
+			})).rejects.toMatchObject({ commitState: "not_committed", code: "IO_ERROR" });
+			backup.mockRestore();
+			expect(files.get("临床医学/外科学.md")).toBe("# 外科学\n原始段落\n");
 			const patchRes = await executeAiNoteCommand(input, "patch_note", {
 				operationId: "surgery-test", path: "临床医学/外科学.md",
 				beforeSha256: readRes.beforeSha256,

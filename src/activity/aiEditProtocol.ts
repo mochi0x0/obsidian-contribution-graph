@@ -187,6 +187,17 @@ export class AiNoteError extends Error {
 	}
 }
 
+// 仅包裹能证明尚未提交正文的操作，不得用于实际写入或提交后的处理。
+export async function beforeNoteCommit<T>(action: () => Promise<T>): Promise<T> {
+	try { return await action(); }
+	catch (error) {
+		if (error instanceof AiNoteError) throw error;
+		throw new AiNoteError("IO_ERROR", "读取或保存快照失败，未修改笔记，请检查文件权限与可用空间", {
+			retrySafe: false, details: { code: (error as { code?: string })?.code },
+		});
+	}
+}
+
 export function defaultAiWritePolicy(mode: AiWritePolicyMode = "collection-scope"): AiWritePolicy {
 	return {
 		mode,

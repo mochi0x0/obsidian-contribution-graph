@@ -8,6 +8,7 @@ import {
 	AiEditEvent,
 	AiEditPolicy,
 	AiNoteError,
+	beforeNoteCommit,
 	DEFAULT_MAX_NOTE_BYTES,
 	evaluateWritePermission,
 	formatAiEditDate,
@@ -47,7 +48,6 @@ type BridgeVault = Vault & {
 	getMarkdownFiles?(): TFile[];
 	read(file: TFile): Promise<string>;
 	process?(file: TFile, fn: (data: string) => string): Promise<string>;
-	modify(file: TFile, data: string): Promise<void>;
 	create(path: string, data: string): Promise<TFile>;
 	createFolder(path: string): Promise<unknown>;
 };
@@ -321,7 +321,7 @@ export class AiEditBridgeServer {
 		if (typeof backupId !== "string" || typeof beforeSha256 !== "string" || !/^[0-9a-f]{64}$/.test(beforeSha256)) {
 			throw new AiNoteError("INVALID_REQUEST", "恢复备份需要有效的 backupId 与当前笔记的 SHA-256 摘要");
 		}
-		const backup = await this.options.spool.readBackup(backupId);
+		const backup = await beforeNoteCommit(() => this.options.spool.readBackup(backupId));
 		if (!backup) throw new AiNoteError("BACKUP_NOT_FOUND", `未找到指定的备份快照：${backupId}`);
 		if (!backup.meta.existed) throw new AiNoteError("BACKUP_NOT_FOUND", "新建前快照不包含可恢复的笔记");
 		const receivedAt = Date.now();
@@ -365,7 +365,7 @@ export class AiEditBridgeServer {
 			throw new AiNoteError("NOTE_NOT_FOUND", `目标笔记不存在：${notePath}`, { noteModified: false, retrySafe: false });
 		}
 
-		const initialContent = existingFile ? await vault.read(existingFile) : "";
+		const initialContent = existingFile ? await beforeNoteCommit(() => vault.read(existingFile)) : "";
 		const readAt = Date.now();
 		const initialSha = this.sha256(initialContent);
 		if (initialSha !== input.beforeSha256) {
@@ -408,7 +408,7 @@ export class AiEditBridgeServer {
 
 		const afterSha = this.sha256(candidateContent);
 		const validatedAt = Date.now();
-		const backupId = await this.options.spool.saveBackup({
+		const backupId = await beforeNoteCommit(() => this.options.spool.saveBackup({
 			path: notePath,
 			source: input.source,
 			operation: input.operation,
@@ -418,8 +418,8 @@ export class AiEditBridgeServer {
 			afterSha256: afterSha,
 			beforeBytes: Buffer.byteLength(initialContent, "utf8"),
 			afterBytes,
-		}, initialContent);
-		if (existingFile) this.assertEditorClean(notePath, await vault.read(existingFile));
+		}, initialContent));
+		if (existingFile) this.assertEditorClean(notePath, await beforeNoteCommit(() => vault.read(existingFile)));
 
 		const savedAt = Date.now();
 		let actualBefore = initialContent;
@@ -454,7 +454,7 @@ export class AiEditBridgeServer {
 				});
 			}
 		} else {
-			await this.ensureParentFolders(notePath);
+			await beforeNoteCommit(() => this.ensureParentFolders(notePath));
 			if (vault.getAbstractFileByPath(notePath)) throw new AiNoteError("NOTE_ALREADY_EXISTS", "目标笔记已被创建，拒绝覆盖");
 			await vault.create(notePath, candidateContent);
 		}
