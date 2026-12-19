@@ -55,7 +55,7 @@ export class AiEditIntake {
 		this.vault[AI_EDIT_BRIDGE] = this.receive;
 		this.publish();
 		if (this.bridge) {
-			void this.bridge.start().catch(error => console.warn("本地 AI 写入桥接启动失败，已回退为本机队列模式", error));
+			void this.bridge.start().catch(error => console.warn("本地 AI 写入桥接启动失败，外部写入将暂停，请检查桥接状态", error));
 		}
 		if (!this.spool) return;
 		this.syncDrainTimer(this.policy().enabled);
