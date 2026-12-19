@@ -84,6 +84,7 @@ export interface AiEditReceipt {
 export interface AiBridgeInfo {
 	version: 1;
 	protocolVersion: number;
+	safeWrites?: boolean;
 	port: number;
 	token: string;
 	pid: number;
@@ -143,24 +144,33 @@ export type AiNoteErrorCode =
 	| "POLICY_INVALID"
 	| "BACKUP_NOT_FOUND"
 	| "BRIDGE_UNAVAILABLE"
+	| "BRIDGE_TIMEOUT"
+	| "BRIDGE_HTTP_ERROR"
+	| "BRIDGE_DISCONNECTED"
+	| "BRIDGE_INVALID_RESPONSE"
+	| "BRIDGE_INVALID"
+	| "OPERATION_PENDING"
+	| "OPERATION_CONFLICT"
 	| "IO_ERROR";
 
 export class AiNoteError extends Error {
 	readonly code: AiNoteErrorCode;
-	readonly noteModified: boolean;
+	readonly noteModified?: boolean;
+	readonly commitState: "unknown" | "committed" | "not_committed";
 	readonly retrySafe: boolean;
 	readonly details?: Record<string, unknown>;
 
 	constructor(
 		code: AiNoteErrorCode,
 		message: string,
-		options: { noteModified?: boolean; retrySafe?: boolean; details?: Record<string, unknown> } = {},
+		options: { commitState?: "unknown" | "committed" | "not_committed"; noteModified?: boolean; retrySafe?: boolean; details?: Record<string, unknown> } = {},
 	) {
 		super(message);
 		this.name = "AiNoteError";
 		this.code = code;
-		this.noteModified = options.noteModified ?? false;
-		this.retrySafe = options.retrySafe ?? !this.noteModified;
+		this.commitState = options.commitState ?? (options.noteModified ? "committed" : "not_committed");
+		this.noteModified = this.commitState === "unknown" ? undefined : this.commitState === "committed";
+		this.retrySafe = this.commitState === "not_committed" && (options.retrySafe ?? true);
 		this.details = options.details;
 	}
 
@@ -169,7 +179,8 @@ export class AiNoteError extends Error {
 			ok: false,
 			errorCode: this.code,
 			message: this.message,
-			noteModified: this.noteModified,
+			commitState: this.commitState,
+			...(this.noteModified === undefined ? {} : { noteModified: this.noteModified }),
 			retrySafe: this.retrySafe,
 			...(this.details ? { details: this.details } : {}),
 		};
@@ -354,6 +365,7 @@ export function parseAiBridgeInfo(input: unknown): AiBridgeInfo | undefined {
 		vaultRoot: value.vaultRoot,
 		pluginVersion: value.pluginVersion,
 		startedAt: value.startedAt,
+		safeWrites: value.safeWrites === true,
 	};
 }
 

@@ -27,6 +27,7 @@ export interface AiNoteSnapshot {
 	digest: string;
 	exists?: boolean;
 	mtimeMs?: number;
+	fileIdentity?: string;
 	canonicalPath?: string;
 	backupId?: string;
 	verified?: boolean;
@@ -37,6 +38,7 @@ export interface AiNoteCommitContext {
 	operation: "write" | "patch" | "restore";
 	source: string;
 	before: AiNoteSnapshot;
+	expectedExists: boolean;
 	backupId?: string;
 }
 
@@ -98,6 +100,7 @@ export type StatisticsWriteStatus = "recorded" | "queued" | "skipped" | "pending
 export type StatisticsSkipReason = "disabled" | "out-of-scope" | "no-counted-changes" | "unavailable";
 
 export interface AiNoteWriteResult {
+	timingMs?: Record<string, number>;
 	ok: true;
 	status: "unchanged" | "committed" | "committed-without-statistics" | "committed-pending-statistics";
 	noteStatus: NoteWriteStatus;
@@ -208,6 +211,12 @@ export class AiNoteWriter {
 		const backup = await this.options.store.readBackup(request.backupId);
 		if (!backup) {
 			throw new AiNoteError("BACKUP_NOT_FOUND", `未找到指定的备份快照：${request.backupId}`);
+		}
+		if (digest(backup.content) !== backup.meta.beforeSha256 || Buffer.byteLength(backup.content, "utf8") !== backup.meta.beforeBytes) {
+			throw new AiNoteError("IO_ERROR", "备份正文与元数据校验不一致，已拒绝恢复", { noteModified: false, retrySafe: false });
+		}
+		if (!backup.meta.existed) {
+			throw new AiNoteError("BACKUP_NOT_FOUND", "此快照记录的是新建笔记前的空状态，不能作为正文恢复", { noteModified: false, retrySafe: false });
 		}
 		const notePath = backup.meta.path;
 		this.assertWritablePath(notePath);
@@ -366,6 +375,7 @@ export class AiNoteWriter {
 			operation: input.operation,
 			source: this.options.source,
 			before: input.before,
+			expectedExists: input.before.exists !== false,
 			backupId,
 		};
 
@@ -544,7 +554,7 @@ export class AiNoteWriter {
 				...(result.changes ? { addedChars: result.changes.addedChars, deletedChars: result.changes.deletedChars } : {}),
 			});
 		} catch {
-			// Audit logging must never mask a committed note write.
+			(result.warnings ??= []).push("正文已提交，审计记录保存失败，请勿重复写入");
 		}
 	}
 }

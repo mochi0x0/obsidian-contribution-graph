@@ -1,3 +1,4 @@
+import { settleAiOperation } from "./aiOperationJournal";
 import type * as Http from "http";
 import type * as Crypto from "crypto";
 import type { TFile, Vault } from "obsidian";
@@ -99,7 +100,7 @@ export class AiEditBridgeServer {
 		this.port = address.port;
 		await this.options.spool.writeBridgeInfoAsync({
 			version: 1,
-			protocolVersion: AI_BRIDGE_PROTOCOL_VERSION,
+			safeWrites: true, protocolVersion: AI_BRIDGE_PROTOCOL_VERSION,
 			port: this.port,
 			token: this.token,
 			pid: process.pid,
@@ -132,7 +133,7 @@ export class AiEditBridgeServer {
 			if (req.method === "GET" && url === "/health") {
 				this.sendJson(res, 200, {
 					ok: true,
-					protocolVersion: AI_BRIDGE_PROTOCOL_VERSION,
+					safeWrites: true, protocolVersion: AI_BRIDGE_PROTOCOL_VERSION,
 					pluginVersion: this.options.pluginVersion ?? "",
 					pid: process.pid,
 					vaultRoot: this.options.spool.vaultRoot,
@@ -149,11 +150,11 @@ export class AiEditBridgeServer {
 				return;
 			}
 			if (url === "/write") {
-				this.sendJson(res, 200, await this.handleWrite(body));
+				this.sendJson(res, 200, await this.runMutation(body, () => this.handleWrite(body)));
 				return;
 			}
 			if (url === "/patch") {
-				this.sendJson(res, 200, await this.handlePatch(body));
+				this.sendJson(res, 200, await this.runMutation(body, () => this.handlePatch(body)));
 				return;
 			}
 			if (url === "/backups/list") {
@@ -161,7 +162,7 @@ export class AiEditBridgeServer {
 				return;
 			}
 			if (url === "/backups/restore") {
-				this.sendJson(res, 200, await this.handleRestore(body));
+				this.sendJson(res, 200, await this.runMutation(body, () => this.handleRestore(body)));
 				return;
 			}
 			this.sendJson(res, 404, new AiNoteError("INVALID_REQUEST", "未知的桥接接口").toJSON());
@@ -172,6 +173,27 @@ export class AiEditBridgeServer {
 			}
 			const message = error instanceof Error ? error.message : String(error);
 			this.sendJson(res, 500, new AiNoteError("IO_ERROR", message).toJSON());
+		}
+	}
+
+	private async runMutation(body: Record<string, unknown>, execute: () => Promise<AiNoteWriteResult>) {
+		const operationId = body.operationId;
+		if (typeof operationId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(operationId)) {
+			throw new AiNoteError("INVALID_REQUEST", "请更新写入脚本并提供有效的操作编号", { retrySafe: false });
+		}
+		const root = this.options.spool.root;
+		try {
+			const result = await execute();
+			const response = { ...result, operationId, commitState: result.noteStatus };
+			try { settleAiOperation(root, operationId, "committed", response); }
+			catch { return { ...response, journalWarning: "正文操作完成，桥接回执保存失败，禁止重复提交" }; }
+			return response;
+		} catch (error) {
+			if (error instanceof AiNoteError && error.commitState === "not_committed") {
+				try { settleAiOperation(root, operationId, "not_committed"); }
+				catch { /* 客户端收到明确拒绝后也会尝试保存回执 */ }
+			}
+			throw error;
 		}
 	}
 
@@ -201,9 +223,7 @@ export class AiEditBridgeServer {
 			typeof body.endLine === "number" ? body.endLine : undefined,
 		);
 		const permission = evaluateWritePermission(canonicalPath, policy, this.caseInsensitive);
-		const activeCheck = exists && this.options.checkActiveEditor
-			? this.options.checkActiveEditor(canonicalPath, content)
-			: { active: false };
+		const activeCheck = exists ? this.checkEditorState(canonicalPath, content) : { active: false };
 		return {
 			ok: true,
 			path: canonicalPath,
@@ -230,7 +250,7 @@ export class AiEditBridgeServer {
 		const content = body.content;
 		const beforeSha256 = body.beforeSha256;
 		const source = body.source;
-		const mode = body.mode === "create" || body.mode === "replace" ? body.mode : undefined;
+		const mode = body.mode === "create" ? "create" : "replace";
 		const preserveEol = body.preserveEol !== false;
 		const confirmDestructive = body.confirmDestructive === true;
 
@@ -238,8 +258,10 @@ export class AiEditBridgeServer {
 		if (!isAiNotePath(requestedPath) || typeof content !== "string" || typeof beforeSha256 !== "string" || !/^[0-9a-f]{64}$/.test(beforeSha256)) {
 			throw new AiNoteError("INVALID_REQUEST", "写入需要有效路径、Markdown 内容与读取时的 SHA-256 摘要");
 		}
+		const receivedAt = Date.now();
 		return this.serializePath(requestedPath, () =>
 			this.executeMutation({
+				receivedAt,
 				operation: "write",
 				source,
 				requestedPath,
@@ -269,8 +291,10 @@ export class AiEditBridgeServer {
 		if (!isAiNotePath(requestedPath) || !Array.isArray(edits) || typeof beforeSha256 !== "string" || !/^[0-9a-f]{64}$/.test(beforeSha256)) {
 			throw new AiNoteError("INVALID_REQUEST", "局部补丁需要有效路径、edits 数组与读取时的 SHA-256 摘要");
 		}
+		const receivedAt = Date.now();
 		return this.serializePath(requestedPath, () =>
 			this.executeMutation({
+				receivedAt,
 				operation: "patch",
 				source,
 				requestedPath,
@@ -299,8 +323,11 @@ export class AiEditBridgeServer {
 		}
 		const backup = await this.options.spool.readBackup(backupId);
 		if (!backup) throw new AiNoteError("BACKUP_NOT_FOUND", `未找到指定的备份快照：${backupId}`);
+		if (!backup.meta.existed) throw new AiNoteError("BACKUP_NOT_FOUND", "新建前快照不包含可恢复的笔记");
+		const receivedAt = Date.now();
 		return this.serializePath(backup.meta.path, () =>
 			this.executeMutation({
+				receivedAt,
 				operation: "restore",
 				source,
 				requestedPath: backup.meta.path,
@@ -312,6 +339,7 @@ export class AiEditBridgeServer {
 	}
 
 	private async executeMutation(input: {
+		receivedAt: number;
 		operation: "write" | "patch" | "restore";
 		source: string;
 		requestedPath: string;
@@ -322,6 +350,7 @@ export class AiEditBridgeServer {
 	}): Promise<AiNoteWriteResult> {
 		const policy = this.options.policy();
 		const vault = this.options.vault as BridgeVault;
+		const start = Date.now();
 		const existingFile = this.findMarkdownFile(input.requestedPath);
 		const notePath = existingFile?.path ?? input.requestedPath;
 
@@ -337,6 +366,7 @@ export class AiEditBridgeServer {
 		}
 
 		const initialContent = existingFile ? await vault.read(existingFile) : "";
+		const readAt = Date.now();
 		const initialSha = this.sha256(initialContent);
 		if (initialSha !== input.beforeSha256) {
 			throw new AiNoteError("STALE_VERSION", "AI 编辑的原始版本已变化，请重新读取后再提交", {
@@ -346,16 +376,7 @@ export class AiEditBridgeServer {
 			});
 		}
 
-		if (existingFile && this.options.checkActiveEditor) {
-			const active = this.options.checkActiveEditor(notePath, initialContent);
-			if (active.active) {
-				throw new AiNoteError(
-					"NOTE_ACTIVE_IN_EDITOR",
-					active.reason || "该笔记正在 Obsidian 编辑器中活跃编辑，已拒绝 AI 写入以保护未保存修改",
-					{ noteModified: false, retrySafe: true },
-				);
-			}
-		}
+		if (existingFile) this.assertEditorClean(notePath, initialContent);
 
 		const candidateContent = input.computeNext(initialContent, !!existingFile);
 		const maxBytes = resolveAiWritePolicy(policy).maxNoteBytes ?? DEFAULT_MAX_NOTE_BYTES;
@@ -386,6 +407,7 @@ export class AiEditBridgeServer {
 		}
 
 		const afterSha = this.sha256(candidateContent);
+		const validatedAt = Date.now();
 		const backupId = await this.options.spool.saveBackup({
 			path: notePath,
 			source: input.source,
@@ -397,7 +419,9 @@ export class AiEditBridgeServer {
 			beforeBytes: Buffer.byteLength(initialContent, "utf8"),
 			afterBytes,
 		}, initialContent);
+		if (existingFile) this.assertEditorClean(notePath, await vault.read(existingFile));
 
+		const savedAt = Date.now();
 		let actualBefore = initialContent;
 		let actualAfter = candidateContent;
 		if (existingFile) {
@@ -411,6 +435,7 @@ export class AiEditBridgeServer {
 							details: { expectedSha256: input.beforeSha256, currentSha256: currentSha },
 						});
 					}
+					this.assertEditorClean(notePath, current);
 					actualBefore = current;
 					actualAfter = input.computeNext(current, true);
 					if (input.operation !== "restore") {
@@ -423,14 +448,47 @@ export class AiEditBridgeServer {
 					return actualAfter;
 				});
 			} else {
-				await vault.modify(existingFile, candidateContent);
+				throw new AiNoteError("IO_ERROR", "当前 Obsidian 版本不支持安全的原子笔记提交，已拒绝修改", {
+					noteModified: false,
+					retrySafe: false,
+				});
 			}
 		} else {
 			await this.ensureParentFolders(notePath);
+			if (vault.getAbstractFileByPath(notePath)) throw new AiNoteError("NOTE_ALREADY_EXISTS", "目标笔记已被创建，拒绝覆盖");
 			await vault.create(notePath, candidateContent);
 		}
 
-		return this.finalizeStatisticsAndAudit(input.operation, input.source, notePath, actualBefore, actualAfter, backupId, policy);
+		const committedAt = Date.now();
+		const result = await this.finalizeStatisticsAndAudit(input.operation, input.source, notePath, actualBefore, actualAfter, backupId, policy);
+		result.timingMs = {
+			queue: start - input.receivedAt, read: readAt - start, validate: validatedAt - readAt,
+			backup: savedAt - validatedAt, commit: committedAt - savedAt, statistics: Date.now() - committedAt,
+		};
+		return result;
+	}
+
+	private checkEditorState(path: string, content: string): ActiveEditorCheckResult {
+		if (!this.options.checkActiveEditor) return { active: true, reason: "无法确认编辑器状态，请稍后重读笔记再试" };
+		try {
+			const result = this.options.checkActiveEditor(path, content);
+			if (!result || typeof result.active !== "boolean") {
+				return { active: true, reason: "无法确认编辑器状态，请稍后重读笔记再试" };
+			}
+			return result;
+		} catch {
+			return { active: true, reason: "无法确认编辑器状态，请稍后重读笔记再试" };
+		}
+	}
+
+	private assertEditorClean(path: string, content: string): void {
+		const active = this.checkEditorState(path, content);
+		if (active.active) {
+			throw new AiNoteError("NOTE_ACTIVE_IN_EDITOR", active.reason || "该笔记正在编辑，已拒绝 AI 写入", {
+				noteModified: false,
+				retrySafe: true,
+			});
+		}
 	}
 
 	private async finalizeStatisticsAndAudit(
@@ -549,7 +607,9 @@ export class AiEditBridgeServer {
 			...(result.backupId ? { backupId: result.backupId } : {}),
 			...(result.changes ? { addedChars: result.changes.addedChars, deletedChars: result.changes.deletedChars } : {}),
 		};
-		await this.options.spool.appendAudit(entry).catch(() => undefined);
+		await this.options.spool.appendAudit(entry).catch(() => {
+			(result.warnings ??= []).push("正文已提交，审计记录保存失败，请勿重复写入");
+		});
 	}
 
 	private findMarkdownFile(notePath: string): TFile | undefined {

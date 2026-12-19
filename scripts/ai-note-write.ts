@@ -1,27 +1,24 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, realpathSync } from "node:fs";
-import * as http from "node:http";
+import { assertOffline, routeBridge } from "./ai-note-bridge";
+import { reviewInterrupted, runAiOperation } from "../src/activity/aiOperationJournal";
 import { createInterface } from "node:readline";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import * as pathApi from "node:path";
 import * as cryptoApi from "node:crypto";
 import * as fsSync from "node:fs";
 import {
-	AI_BRIDGE_PROTOCOL_VERSION,
 	AiAuditEntry,
-	AiBridgeInfo,
 	AiEditEvent,
 	AiEditPolicy,
 	AiEditReceipt,
 	AiNoteBackupMeta,
 	AiNoteError,
-	AiNoteErrorCode,
 	aiEditSpoolPath,
 	DEFAULT_MAX_NOTE_BYTES,
 	evaluateWritePermission,
 	isAiNotePath,
 	isNoteInCollectionScope,
-	parseAiBridgeInfo,
 	parseAiEditPolicy,
 	pathCompareKey,
 	resolveAiWritePolicy,
@@ -36,7 +33,6 @@ const WRITER_VERSION = typeof __AI_WRITER_VERSION__ === "string" ? __AI_WRITER_V
 const LOCK_STALE_MS = 60_000;
 const RECOVERY_STALE_MS = 15_000;
 const RENAME_RETRY_DELAYS_MS = [40, 80, 160, 320];
-const BRIDGE_TIMEOUT_MS = 15_000;
 
 interface LockHandle {
 	path: string;
@@ -48,10 +44,12 @@ export class DiskStore implements AiNoteStore {
 	private readonly vault: string;
 	private readonly spoolRoot: string;
 	private readonly spool: AiEditSpool;
+	private readonly assertOffline?: () => Promise<void>;
 
-	constructor(vault: string, spoolRoot: string) {
+	constructor(vault: string, spoolRoot: string, assertOffline?: () => Promise<void>) {
 		this.vault = vault;
 		this.spoolRoot = spoolRoot;
+		this.assertOffline = assertOffline;
 		const realVault = realpathSync(vault);
 		this.spool = new AiEditSpool(fsSync, pathApi, spoolRoot, realVault, cryptoApi);
 	}
@@ -61,6 +59,7 @@ export class DiskStore implements AiNoteStore {
 		let content = "";
 		let exists = true;
 		let mtimeMs: number | undefined;
+		let fileIdentity: string | undefined;
 		try {
 			const stat = await fs.stat(target);
 			if (!stat.isFile()) throw new AiNoteError("PATH_INVALID", "目标路径不是普通文件");
@@ -68,6 +67,7 @@ export class DiskStore implements AiNoteStore {
 				throw new AiNoteError("NOTE_TOO_LARGE", `目标笔记体积 ${stat.size} 字节超过读取上限`);
 			}
 			mtimeMs = stat.mtimeMs;
+			fileIdentity = `${stat.dev}:${stat.ino}`;
 			content = await fs.readFile(target, "utf8");
 		} catch (error) {
 			if (error instanceof AiNoteError) throw error;
@@ -75,16 +75,20 @@ export class DiskStore implements AiNoteStore {
 			exists = false;
 		}
 		const digest = hash(content);
-		return { content, revision: digest, digest, exists, mtimeMs, canonicalPath };
+		return { content, revision: digest, digest, exists, mtimeMs, fileIdentity, canonicalPath };
 	}
 
 	async commitNote(path: string, content: string, expectedRevision: string, commitContext?: AiNoteCommitContext): Promise<AiNoteSnapshot> {
 		const { target, canonicalPath } = await this.safeTarget(path);
 		const lock = await this.acquireLock(this.noteLockPath(target));
 		try {
+			const beforeSnapshot = await this.readNote(canonicalPath);
+			const expectedExists = commitContext?.expectedExists ?? beforeSnapshot.exists !== false;
 			const verifyVersion = async () => {
+				await this.assertOffline?.();
 				const current = await this.readNote(canonicalPath);
-				if (current.revision !== expectedRevision) {
+				if (current.revision !== expectedRevision || current.exists !== expectedExists ||
+					current.fileIdentity !== beforeSnapshot.fileIdentity) {
 					throw new AiNoteError("STALE_VERSION", "AI 编辑的原始版本已变化，请重新读取后再提交", {
 						noteModified: false,
 						retrySafe: true,
@@ -93,8 +97,14 @@ export class DiskStore implements AiNoteStore {
 				}
 				return current;
 			};
-
-			const beforeSnapshot = await verifyVersion();
+			if (beforeSnapshot.revision !== expectedRevision || beforeSnapshot.exists !== expectedExists ||
+				(commitContext?.before.fileIdentity !== undefined && commitContext.before.fileIdentity !== beforeSnapshot.fileIdentity)) {
+				throw new AiNoteError("STALE_VERSION", "AI 编辑的原始版本已变化，请重新读取后再提交", {
+					noteModified: false, retrySafe: true,
+					details: { expectedSha256: expectedRevision, currentSha256: beforeSnapshot.digest },
+				});
+			}
+			await this.assertOffline?.();
 			const afterDigest = hash(content);
 			let backupId: string | undefined;
 			if (commitContext) {
@@ -113,7 +123,7 @@ export class DiskStore implements AiNoteStore {
 
 			await this.atomicWriteNote(target, content, async () => {
 				await verifyVersion();
-			});
+			}, !expectedExists);
 
 			// Once atomicWriteNote finishes, the file IS committed on disk.
 			// Never throw a post-commit read failure as if the write did not happen.
@@ -191,6 +201,8 @@ export class DiskStore implements AiNoteStore {
 		return this.spool.listBackups(path, limit);
 	}
 
+	pruneBackups() { return this.spool.pruneBackupsAfterCommit(); }
+
 	readBackup(backupId: string): Promise<{ meta: AiNoteBackupMeta; content: string } | undefined> {
 		return this.spool.readBackup(backupId);
 	}
@@ -239,7 +251,7 @@ export class DiskStore implements AiNoteStore {
 		return { target: current, canonicalPath: resolvedParts.join("/") };
 	}
 
-	private async atomicWriteNote(target: string, content: string, verify?: () => Promise<void>): Promise<void> {
+	private async atomicWriteNote(target: string, content: string, verify?: () => Promise<void>, exclusive = false): Promise<void> {
 		const targetDir = dirname(target);
 		await fs.mkdir(targetDir, { recursive: true });
 
@@ -259,18 +271,22 @@ export class DiskStore implements AiNoteStore {
 			temporary = join(targetDir, `.cg-tmp-${randomUUID()}`);
 		}
 
-		try {
+		const publish = async () => {
 			await writeAndSyncTemp(temporary, content, mode);
-			await this.renameWithRetry(temporary, target, verify);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EXDEV" && temporary.startsWith(spoolTmpDir)) {
-				await fs.rm(temporary, { force: true }).catch(() => undefined);
-				temporary = join(targetDir, `.cg-tmp-${randomUUID()}`);
-				await writeAndSyncTemp(temporary, content, mode);
-				await this.renameWithRetry(temporary, target, verify);
-				return;
+			if (!exclusive) return this.renameWithRetry(temporary, target, verify);
+			await verify?.();
+			try { await fs.link(temporary, target); }
+			catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				throw new AiNoteError("NOTE_ALREADY_EXISTS", "目标笔记已在提交期间创建，拒绝覆盖", { retrySafe: false });
 			}
-			throw error;
+		};
+		try { await publish(); }
+		catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EXDEV" || dirname(temporary) !== spoolTmpDir) throw error;
+			await fs.rm(temporary, { force: true });
+			temporary = join(targetDir, `.cg-tmp-${randomUUID()}`);
+			await publish();
 		} finally {
 			await fs.rm(temporary, { force: true }).catch(() => undefined);
 		}
@@ -499,103 +515,49 @@ function loadPolicy(spool: string, allowOutOfScope: boolean): { policy?: AiEditP
 	return { policy, warning };
 }
 
-function loadActiveBridge(spool: string, realVault: string): AiBridgeInfo | undefined {
+type CommandInput = Record<string, string | boolean>;
+type Payload = Record<string, unknown>;
+
+export async function executeAiNoteCommand(input: CommandInput, name: string, request: unknown): Promise<unknown> {
+	const paths = resolvePaths(input);
+	const { vault, realVault, source, spool } = paths;
+	const value = request && typeof request === "object" && !Array.isArray(request) ? { ...request } as Payload : {};
+	const store = new DiskStore(vault, spool, () => assertOffline(spool, realVault));
+	if (name === "read_note" || name === "list_note_backups") return dispatch(input, name, value, paths, store);
+	const operationId = value.operationId ?? randomUUID();
+	if (typeof operationId !== "string") throw new AiNoteError("INVALID_REQUEST", "操作编号必须是字符串");
+	const path = name === "restore_note_backup" && typeof value.backupId === "string"
+		? (await store.readBackup(value.backupId))?.meta.path : value.path;
+	if (!path && name === "restore_note_backup") throw new AiNoteError("BACKUP_NOT_FOUND", "找不到有效的恢复快照");
+	if (!isAiNotePath(path) || typeof value.beforeSha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.beforeSha256)) {
+		throw new AiNoteError("INVALID_REQUEST", "请提供有效的笔记路径和最新全文摘要");
+	}
+	value.operationId = operationId;
+	if (name === "write_note" && value.mode !== "create") value.mode = "replace";
+	const fingerprint = hash(JSON.stringify([name, source, Object.keys(value).sort().map(key => [key, value[key]])]));
+	const op = { operationId, path, fingerprint, beforeSha256: value.beforeSha256 };
 	try {
-		const raw = fsSync.readFileSync(join(spool, "bridge.json"), "utf8");
-		const info = parseAiBridgeInfo(JSON.parse(raw));
-		if (!info) return undefined;
-		if (info.protocolVersion !== AI_BRIDGE_PROTOCOL_VERSION) return undefined;
-		if (!processExists(info.pid)) return undefined;
-		if (pathCompareKey(info.vaultRoot) !== pathCompareKey(realVault)) return undefined;
-		return info;
-	} catch {
-		return undefined;
+		const outcome = await runAiOperation(spool, op, async () => {
+			const result = await dispatch(input, name, value, paths, store);
+			return { ...result, operationId, commitState: result.noteStatus };
+		});
+		await store.pruneBackups().catch(() => undefined);
+		return outcome;
+	} catch (error) {
+		if (error instanceof AiNoteError) throw new AiNoteError(error.code, error.message, {
+			commitState: error.commitState, retrySafe: error.retrySafe, details: { ...error.details, operationId },
+		});
+		throw new AiNoteError("IO_ERROR", "无法确认写入结果，请回读核验，禁止重放", {
+			commitState: "unknown", details: { operationId, code: (error as NodeJS.ErrnoException).code },
+		});
 	}
 }
 
-function callBridge(info: AiBridgeInfo, endpoint: string, payload: Record<string, unknown>): Promise<unknown | undefined> {
-	return new Promise((resolvePromise) => {
-		const body = Buffer.from(JSON.stringify(payload), "utf8");
-		const req = http.request({
-			hostname: "127.0.0.1",
-			port: info.port,
-			path: endpoint,
-			method: "POST",
-			headers: {
-				"Authorization": `Bearer ${info.token}`,
-				"Content-Type": "application/json; charset=utf-8",
-				"Content-Length": String(body.length),
-			},
-			timeout: BRIDGE_TIMEOUT_MS,
-		}, res => {
-			const chunks: Buffer[] = [];
-			res.on("data", chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-			res.on("end", () => {
-				if (res.statusCode !== 200) {
-					resolvePromise(undefined);
-					return;
-				}
-				try {
-					resolvePromise(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-				} catch {
-					resolvePromise(undefined);
-				}
-			});
-		});
-		req.on("timeout", () => {
-			req.destroy();
-			resolvePromise(undefined);
-		});
-		req.on("error", () => {
-			resolvePromise(undefined);
-		});
-		req.end(body);
-	});
-}
-
-function assertBridgeOrThrow(response: unknown): unknown {
-	if (response && typeof response === "object" && (response as { ok?: unknown }).ok === false) {
-		const err = response as { errorCode?: AiNoteErrorCode; message?: string; noteModified?: boolean; retrySafe?: boolean; details?: Record<string, unknown> };
-		throw new AiNoteError(err.errorCode ?? "IO_ERROR", err.message ?? "本地桥接操作失败", {
-			noteModified: err.noteModified === true,
-			retrySafe: err.retrySafe === true,
-			details: err.details,
-		});
-	}
-	return response;
-}
-
-export async function executeAiNoteCommand(
-	input: Record<string, string | boolean>,
-	name: string,
-	request: unknown,
-): Promise<unknown> {
-	const { vault, realVault, source, spool, allowOutOfScope } = resolvePaths(input);
-	const value = (request && typeof request === "object" && !Array.isArray(request) ? request : {}) as Record<string, unknown>;
-
-	// Prefer Obsidian live bridge when Obsidian is running (unless explicitly disabled or allow-out-of-scope overrides policy).
-	const bridgeDisabled = input["no-bridge"] === true || process.env.CONTRIBUTION_GRAPH_AI_NO_BRIDGE === "1" || allowOutOfScope;
-	if (!bridgeDisabled) {
-		const bridge = loadActiveBridge(spool, realVault);
-		if (bridge) {
-			const endpointMap: Record<string, string> = {
-				read_note: "/read",
-				write_note: "/write",
-				patch_note: "/patch",
-				list_note_backups: "/backups/list",
-				restore_note_backup: "/backups/restore",
-			};
-			const endpoint = endpointMap[name];
-			if (endpoint) {
-				const bridgeResponse = await callBridge(bridge, endpoint, { ...value, source });
-				if (bridgeResponse !== undefined) {
-					return assertBridgeOrThrow(bridgeResponse);
-				}
-			}
-		}
-	}
-
-	const store = new DiskStore(vault, spool);
+async function dispatch(input: CommandInput, name: string, value: Payload, paths: ReturnType<typeof resolvePaths>, store: DiskStore): Promise<Payload> {
+	const { realVault, source, spool, allowOutOfScope } = paths;
+	const disabled = input["no-bridge"] === true || process.env.CONTRIBUTION_GRAPH_AI_NO_BRIDGE === "1" || allowOutOfScope;
+	const route = await routeBridge(spool, realVault, name, { ...value, source }, disabled);
+	if (route.result) return route.result;
 	const { policy, warning: versionWarning } = loadPolicy(spool, allowOutOfScope);
 
 	if (name === "list_note_backups") {
@@ -608,6 +570,7 @@ export async function executeAiNoteCommand(
 	if (name === "read_note") {
 		if (!isAiNotePath(value.path)) throw new AiNoteError("PATH_INVALID", "需要库内 Markdown 笔记的相对路径");
 		const snapshot = await store.readNote(value.path);
+		const offline = await assertOffline(spool, realVault).then(() => true, () => false);
 		const notePath = snapshot.canonicalPath || value.path;
 		const eol = detectNoteEol(snapshot.content);
 		const slice = sliceNoteLines(
@@ -615,6 +578,7 @@ export async function executeAiNoteCommand(
 			typeof value.startLine === "number" ? value.startLine : undefined,
 			typeof value.endLine === "number" ? value.endLine : undefined,
 		);
+		const review = offline && !slice.truncated ? reviewInterrupted(spool, value.path, snapshot.digest) : undefined;
 		const permission = policy
 			? evaluateWritePermission(notePath, policy)
 			: { allowed: false as const, code: "POLICY_MISSING" as const, reason: "尚未检测到插件策略文件，请先打开 Obsidian 加载插件初始化" };
@@ -630,12 +594,12 @@ export async function executeAiNoteCommand(
 			truncated: slice.truncated,
 			eol: eol === "\r\n" ? "crlf" : "lf",
 			sizeBytes: Buffer.byteLength(snapshot.content, "utf8"),
-			writable: permission.allowed,
-			...(permission.allowed ? {} : { writeDeniedCode: permission.code, writeDeniedReason: permission.reason }),
+			writable: permission.allowed && offline && !review,
+			...(permission.allowed ? (offline ? {} : { writeDeniedCode: "BRIDGE_UNAVAILABLE", writeDeniedReason: "尚未确认宿主退出" }) : { writeDeniedCode: permission.code, writeDeniedReason: permission.reason }),
 			trackedForStatistics: policy ? (policy.enabled && isNoteInCollectionScope(notePath, policy.trackedFolders, policy.trackedFiles)) : false,
-			activeInEditor: false,
+			editorState: "unknown",
 			...(policy ? {} : { policyMissing: true }),
-			...(versionWarning ? { warnings: [versionWarning] } : {}),
+			warnings: [review, route.warning, versionWarning, "当前读取磁盘版本，可能不包含尚未保存的编辑器内容"].filter(Boolean),
 			channel: "disk",
 		};
 	}
@@ -647,6 +611,7 @@ export async function executeAiNoteCommand(
 		});
 	}
 
+	await assertOffline(spool, realVault);
 	const writer = new AiNoteWriter({ policy, source, store, newId: randomUUID, channel: "disk" });
 	// Opportunistic locked recovery only if receipts exist
 	if ((await store.listReceipts()).length > 0) {
@@ -658,7 +623,7 @@ export async function executeAiNoteCommand(
 			throw new AiNoteError("INVALID_REQUEST", "恢复备份需要有效的 backupId 和当前笔记的 SHA-256 摘要");
 		}
 		const result = await writer.restore({ backupId: value.backupId, beforeSha256: value.beforeSha256 });
-		return attachWarning(result, versionWarning);
+		return { ...attachWarning(result, versionWarning) };
 	}
 
 	if (!isAiNotePath(value.path)) {
@@ -679,14 +644,14 @@ export async function executeAiNoteCommand(
 			preserveEol: value.preserveEol !== false,
 			confirmDestructive: value.confirmDestructive === true,
 		});
-		return attachWarning(result, versionWarning);
+		return { ...attachWarning(result, versionWarning) };
 	}
 
 	if (name === "write_note") {
 		if (typeof value.content !== "string") {
 			throw new AiNoteError("INVALID_REQUEST", "write_note 需要完整的 Markdown 内容");
 		}
-		const mode = value.mode === "create" || value.mode === "replace" ? value.mode : undefined;
+		const mode = value.mode === "create" ? "create" : "replace";
 		const result = await writer.write({
 			path: value.path,
 			content: value.content,
@@ -695,7 +660,7 @@ export async function executeAiNoteCommand(
 			preserveEol: value.preserveEol !== false,
 			confirmDestructive: value.confirmDestructive === true,
 		});
-		return attachWarning(result, versionWarning);
+		return { ...attachWarning(result, versionWarning) };
 	}
 
 	throw new AiNoteError("INVALID_REQUEST", `不支持的工具名称：${name}`);

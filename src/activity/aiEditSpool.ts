@@ -9,6 +9,8 @@ import {
 	AiEditPolicy,
 	AiEditReceipt,
 	AiNoteBackupMeta,
+	AiNoteError,
+	isAiNotePath,
 	aiEditSpoolPath,
 	DEFAULT_MAX_NOTE_BYTES,
 	DEFAULT_RECEIPT_TTL_MS,
@@ -145,8 +147,24 @@ export class AiEditSpool {
 		await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
 		await this.writeAsync(this.paths.join(dir, `${backupId}.md`), content);
 		await this.writeAsync(this.paths.join(dir, `${backupId}.meta.json`), JSON.stringify(fullMeta));
-		await this.pruneBackupsAsync().catch(() => undefined);
+		const saved = await this.readBackup(backupId);
+		if (!saved || saved.content !== content || saved.meta.path !== meta.path || saved.meta.existed !== meta.existed || saved.meta.beforeSha256 !== meta.beforeSha256) {
+			throw new AiNoteError("IO_ERROR", "写前快照校验失败，已拒绝继续写入笔记", { retrySafe: false });
+		}
 		return backupId;
+	}
+
+	async pruneBackupsAfterCommit(): Promise<void> {
+		const fsp = this.fs.promises;
+		const journalDir = this.paths.join(this.root, "ai-operation-journal");
+		try {
+			for (const name of await fsp.readdir(journalDir)) {
+				if (name.endsWith(".pending")) return;
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+		}
+		await this.pruneBackupsAsync();
 	}
 
 	async listBackups(pathFilter?: string, limit = 20): Promise<readonly AiNoteBackupMeta[]> {
@@ -178,9 +196,11 @@ export class AiEditSpool {
 		if (!BACKUP_ID_PATTERN.test(backupId)) return undefined;
 		const dir = this.backupsDir();
 		const meta = await this.readJsonAsync(this.paths.join(dir, `${backupId}.meta.json`)) as Partial<AiNoteBackupMeta> | undefined;
-		if (!meta || meta.version !== 1 || meta.id !== backupId || typeof meta.path !== "string") return undefined;
+		if (!meta || meta.version !== 1 || meta.id !== backupId || !isAiNotePath(meta.path) || typeof meta.existed !== "boolean") return undefined;
 		try {
 			const content = await this.fs.promises.readFile(this.paths.join(dir, `${backupId}.md`), "utf8");
+			const digest = this.hash.createHash("sha256").update(content, "utf8").digest("hex");
+			if (digest !== meta.beforeSha256 || Buffer.byteLength(content, "utf8") !== meta.beforeBytes) return undefined;
 			return { meta: meta as AiNoteBackupMeta, content };
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;

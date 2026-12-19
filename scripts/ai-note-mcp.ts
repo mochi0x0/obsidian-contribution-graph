@@ -27,6 +27,7 @@ const tools = [
 			type: "object",
 			properties: {
 				path: { type: "string", description: "笔记库内的 Markdown 相对路径" },
+				operationId: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,128}$", description: "可选唯一操作编号。同一请求重试须沿用原编号。结果未知时先核对正文，禁止直接重放。" },
 				beforeSha256: { type: "string", description: "上一笔 read_note 返回的全文 SHA-256 摘要" },
 				edits: {
 					type: "array",
@@ -59,8 +60,9 @@ const tools = [
 			properties: {
 				path: { type: "string", description: "笔记库内的 Markdown 相对路径" },
 				content: { type: "string", description: "完整的 Markdown 笔记正文" },
+				operationId: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,128}$", description: "可选唯一操作编号。同一请求重试须沿用原编号。结果未知时先核对正文，禁止直接重放。" },
 				beforeSha256: { type: "string", description: "上一笔 read_note 返回的全文 SHA-256 摘要（新建时为 read_note 对不存在路径返回的空串摘要）" },
-				mode: { type: "string", enum: ["create", "replace"], description: "可选：create 强制要求文件不存在；replace 强制要求文件已存在" },
+				mode: { type: "string", enum: ["create", "replace"], description: "新建必须显式指定 create，默认 replace 仅允许替换已存在笔记" },
 				preserveEol: { type: "boolean", description: "可选：是否保留原文件换行符（CRLF/LF），默认 true" },
 				confirmDestructive: { type: "boolean", description: "可选：确认大幅删减或删除 Frontmatter/图片嵌入/块 ID 时传 true" },
 			},
@@ -89,6 +91,7 @@ const tools = [
 			type: "object",
 			properties: {
 				backupId: { type: "string", description: "list_note_backups 或写入结果返回的 backupId" },
+				operationId: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,128}$", description: "可选唯一操作编号。同一请求重试须沿用原编号。结果未知时先核对正文，禁止直接重放。" },
 				beforeSha256: { type: "string", description: "当前目标笔记通过 read_note 得到的 SHA-256 摘要" },
 			},
 			required: ["backupId", "beforeSha256"],
@@ -150,7 +153,7 @@ async function callTool(params: JsonObject | undefined, call: (name: string, arg
 				ok: false,
 				errorCode: "IO_ERROR",
 				message: error instanceof Error ? error.message : String(error),
-				noteModified: false,
+				commitState: "unknown",
 				retrySafe: false,
 			};
 		return { isError: true, content: [{ type: "text", text: JSON.stringify(payload) }] };
