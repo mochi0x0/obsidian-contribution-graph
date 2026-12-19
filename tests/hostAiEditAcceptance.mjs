@@ -13,17 +13,17 @@ const executable = "C:/Program Files/Obsidian/Obsidian.exe";
 const statisticsFolder = path.join("Template", "数据", "学习统计");
 const note = "验收/编辑.md";
 const testId = randomUUID();
+const bridgeOnly = process.argv.includes("--bridge-only");
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function runAcceptance() {
 	const remote = (await Promise.all([9257, 9258].map(connectIfOpen))).some(Boolean);
 	assert.equal(remote, false, "隔离验收端口已使用");
 
-	const a = createHost("a", 9257), b = createHost("b", 9258);
+	const a = createHost("a", 9257);
+	let b;
 	try {
 		await a.start();
-		await b.start();
 		await a.evaluate("service.setTrackedFolders(['验收']).then(() => service.setTrackingEnabled(true)).then(() => service.setCountPastedText(false)).then(() => service.setCountAiEdits(true))");
-		await b.evaluate("service.setTrackingEnabled(true).then(() => service.setCountAiEdits(true))");
 		await a.evaluate(`app.vault.create(${JSON.stringify(note)}, '旧版').then(() => true)`);
 		await a.evaluate(`app.workspace.openLinkText(${JSON.stringify(note)}, '', false).then(() => true)`);
 		await a.evaluate(`app.vault[Symbol.for('contribution-graph-local:record-ai-note-edit')]({
@@ -83,25 +83,37 @@ async function runAcceptance() {
 		assert.equal(livePatch.statisticsStatus, "recorded");
 		assert.ok(livePatch.backupId);
 		await a.until(expectedCount(2));
+		if (bridgeOnly) {
+			assert.equal(fs.readFileSync(path.join(a.vault, note), "utf8"), "桥版");
+			assert.equal(livePatch.commitState, "committed");
+			assert.ok(livePatch.operationId);
+			console.log("隔离宿主验收通过，已核对保护路径、人工输入、局部修改、快照和统计。", livePatch.timingMs);
+			return;
+		}
 
 		await a.stop();
 		runWriter(a, "桥版", "新版");
 		await a.start();
 		await a.until(expectedCount(3));
 
+		b = createHost("b", 9258);
+		await b.start();
+		await b.evaluate("service.setTrackingEnabled(true).then(() => service.setCountAiEdits(true))");
 		replayFiles(a, b);
 		await b.until(expectedCount(3));
+		await a.stop();
 		await b.stop();
 		runWriter(b, "新版", "终版");
 		await b.start();
 		await b.until(expectedCount(4));
+		await a.start();
 		replayFiles(b, a);
 		await a.until(expectedCount(4));
 		replayFiles(a, b);
 		await b.until(expectedCount(4));
 		console.log("双端隔离 Obsidian 通过：在线桥接（写保护/脏编辑器拦截/局部补丁/备份）、离线写入补录、统计文件双向重放无重复计数");
 	} finally {
-		await Promise.allSettled([a.stop(), b.stop()]);
+		await Promise.allSettled([a.stop(), b?.stop()]);
 	}
 }
 
