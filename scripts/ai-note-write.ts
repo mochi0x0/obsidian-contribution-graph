@@ -661,7 +661,12 @@ async function stdinText(): Promise<string> {
 
 async function main(): Promise<void> {
 	const input = args(process.argv.slice(2));
-	if (input.mcp === true) return serveAiNotes((name, request) => executeAiNoteCommand(input, name, request));
+	if (input.mcp === true) {
+		const { vault, spool } = resolvePaths(input);
+		const store = new DiskStore(vault, spool);
+		return serveAiNotes((name, request) => executeAiNoteCommand(input, name, request),
+			async id => (await store.readBackup(id))?.meta.path);
+	}
 	const raw = await stdinText();
 	const request = raw.trim() ? JSON.parse(raw) : {};
 	const commandName = input.read ? "read_note"

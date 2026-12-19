@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline";
-import { AiNoteError } from "../src/activity/aiEditProtocol";
+import { AiNoteError, pathCompareKey } from "../src/activity/aiEditProtocol";
 
 type JsonObject = Record<string, unknown>;
 
@@ -100,19 +100,78 @@ const tools = [
 	},
 ];
 
-export async function serveAiNotes(call: (name: string, args: unknown) => Promise<unknown>): Promise<void> {
+type Call = (name: string, args: unknown) => Promise<unknown>;
+
+function limit(available: number) {
+	const queue: (() => void)[] = [];
+	return async (task: () => Promise<unknown>) => {
+		if (available > 0) available--;
+		else await new Promise<void>(resolve => queue.push(resolve));
+		try { return await task(); }
+		finally {
+			const next = queue.shift();
+			if (next) next();
+			else available++;
+		}
+	};
+}
+
+// 同路径先排队，再占用并发名额，避免热点笔记耗尽其他路径的读取名额。
+function schedule(call: Call): Call {
+	const read = limit(8), write = limit(2);
+	const tails = new Map<string, Promise<void>>();
+	return (name, args) => {
+		const path = (args as JsonObject | undefined)?.path;
+		const key = typeof path === "string" ? pathCompareKey(path) : "";
+		const run = name === "read_note" || name === "list_note_backups" ? read : write;
+		const task = () => run(() => call(name, args));
+		if (!key) return task();
+		const result = (tails.get(key) ?? Promise.resolve()).then(task);
+		const tail = result.then(() => undefined, () => undefined);
+		tails.set(key, tail);
+		void tail.then(() => { if (tails.get(key) === tail) tails.delete(key); });
+		return result;
+	};
+}
+
+function outputQueue() {
+	let tail = Promise.resolve();
+	return (response: JsonObject | undefined) => {
+		if (!response) return tail;
+		tail = tail.then(() => new Promise<void>((resolve, reject) => {
+			process.stdout.write(JSON.stringify(response) + "\n", error => error ? reject(error) : resolve());
+		}));
+		return tail;
+	};
+}
+
+export async function serveAiNotes(call: Call, restorePath: (id: string) => Promise<string | undefined>): Promise<void> {
+	const pending = new Set<Promise<void>>();
+	const dispatch = schedule(call);
+	const send = outputQueue();
+	let outputError: unknown;
 	for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
 		if (!line.trim()) continue;
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(line);
-		} catch {
-			process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "JSON 解析失败" } })}\n`);
+		if (pending.size >= 64) await Promise.race(pending);
+		if (outputError) break;
+		let request: JsonObject;
+		try { request = JSON.parse(line); }
+		catch {
+			await send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "JSON 解析失败" } });
 			continue;
 		}
-		const response = await respond(parsed, call);
-		if (response) process.stdout.write(`${JSON.stringify(response)}\n`);
+		const params = request?.params as JsonObject | undefined;
+		const args = params?.arguments as JsonObject | undefined;
+		if (params?.name === "restore_note_backup" && typeof args?.backupId === "string") {
+			// 先解析快照的实际目标，恢复不接受调用方指定的路径。
+			args.path = await restorePath(args.backupId).catch(() => undefined);
+		}
+		const task = respond(request, dispatch).then(send).catch(error => { outputError = error; });
+		pending.add(task);
+		void task.then(() => pending.delete(task));
 	}
+	await Promise.allSettled(pending);
+	if (outputError) throw outputError;
 }
 
 export async function respond(input: unknown, call: (name: string, args: unknown) => Promise<unknown>): Promise<JsonObject | undefined> {

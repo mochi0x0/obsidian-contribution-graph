@@ -412,40 +412,63 @@ describe("MCP JSON-RPC surface", () => {
 		}
 	});
 
-	it("ignores blank stdio lines and serves initialize/tools/call end-to-end on the packaged cjs binary", async () => {
-		const bundlePath = path.resolve("dist", "contribution-graph-local", "ai-note-write.cjs");
-		if (!fs.existsSync(bundlePath)) return;
-		const { spawnSync } = await import("node:child_process");
+	it("实际 MCP 子进程允许跨笔记读取，同路径写入按序复检版本，输入关闭后排空响应", async () => {
 		const env = makeTempVault();
+		const { spawn } = await import("node:child_process");
+		const { build } = await import("esbuild");
+		const bundle = path.join(env.root, "ai-note-write.cjs");
+		const note = "临床医学/打包验收.md";
+		const other = "临床医学/其他.md";
+		const files = new Map([[note, "旧句"], [other, "其他"]]);
+		const file = (path: string) => ({ path, extension: "md" });
+		let release!: () => void;
+		const gate = new Promise<void>(resolve => { release = resolve; });
+		const vault = {
+			getAbstractFileByPath: file,
+			getMarkdownFiles: () => [file(note), file(other)],
+			read: async (f: { path: string }) => files.get(f.path)!,
+			process: async (f: { path: string }, fn: (s: string) => string) => {
+				await gate;
+				files.set(f.path, fn(files.get(f.path)!));
+			},
+		};
+		const bridge = new AiEditBridgeServer({
+			vault: vault as never, policy: () => env.policy, saveEvents: async () => { throw new Error("统计稍后重试"); },
+			checkActiveEditor: () => ({ active: false }),
+			spool: new AiEditSpool(fs, path, env.spool, fs.realpathSync(env.vault), crypto),
+		});
 		try {
-			env.writePolicy();
-			const noteFile = path.join(env.vault, "临床医学", "打包验收.md");
-			fs.writeFileSync(noteFile, "# 标题\n旧句\n", "utf8");
-			const stdin = [
-				"",
-				"   ",
-				JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } }),
-				JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "patch_note", arguments: {
-					path: "临床医学/打包验收.md",
-					beforeSha256: sha256("# 标题\n旧句\n"),
-					edits: [{ oldText: "旧句", newText: "新句" }],
-				} } }),
-				"",
-			].join("\n");
-			const run = spawnSync(process.execPath, [bundlePath, "--mcp", "--vault", env.vault, "--source", "codex", "--spool-root", env.spool], {
-				input: stdin,
-				encoding: "utf8",
-				windowsHide: true,
+			await build({ entryPoints: ["scripts/ai-note-write.ts"], outfile: bundle, bundle: true, platform: "node", target: "node18" });
+			await bridge.start();
+			const child = spawn(process.execPath, [bundle, "--mcp", "--vault", env.vault, "--source", "codex", "--spool-root", env.spool], { windowsHide: true });
+			const call = (id: number, name: string, args: unknown) => JSON.stringify({
+				jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args },
 			});
-			expect(run.status).toBe(0);
-			const lines = run.stdout.trim().split("\n").map(line => JSON.parse(line));
-			expect(lines.length).toBe(2);
+			const patch = { path: note, beforeSha256: sha256("旧句"), edits: [{ oldText: "旧句", newText: "新句" }] };
+			const lines: any[] = [];
+			const closed = new Promise(resolve => child.on("close", resolve));
+			const timeout = setTimeout(release, 1500);
+			child.stdin.end(["", "   ", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+				call(2, "patch_note", patch), call(3, "read_note", { path: other }),
+				call(4, "patch_note", patch), call(5, "read_note", { path: note }), ""].join("\n"));
+			const { createInterface } = await import("node:readline");
+			for await (const line of createInterface({ input: child.stdout })) {
+				const item = JSON.parse(line);
+				lines.push(item);
+				if (item.id === 3) release();
+			}
+			clearTimeout(timeout);
+			expect(await closed).toBe(0);
+			expect(lines.map(line => line.id)).toEqual([1, 3, 2, 4, 5]);
 			expect(lines[0].result.serverInfo.version).toBe("2.0.0");
-			const patchPayload = JSON.parse(lines[1].result.content[0].text);
-			expect(patchPayload.noteStatus).toBe("committed");
-			expect(patchPayload.statisticsStatus).toBe("queued");
-			expect(fs.readFileSync(noteFile, "utf8")).toBe("# 标题\n新句\n");
+			const payload = (id: number) => JSON.parse(lines.find(line => line.id === id).result.content[0].text);
+			expect(payload(2)).toMatchObject({ noteStatus: "committed", statisticsStatus: "queued" });
+			expect(payload(4).errorCode).toBe("STALE_VERSION");
+			expect(payload(5).content).toBe("新句");
+			expect(files.get(note)).toBe("新句");
 		} finally {
+			release();
+			await bridge.stop();
 			env.cleanup();
 		}
 	});
