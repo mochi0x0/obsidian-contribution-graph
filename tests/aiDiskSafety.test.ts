@@ -20,6 +20,21 @@ afterEach(() => {
 });
 
 describe("磁盘提交保护", () => {
+	it("不抢占超龄活锁，短暂占用后重试成功", async () => {
+		const { store, spool } = setup();
+		const lock = path.join(spool, "locks", "recover.lock");
+		fs.mkdirSync(path.dirname(lock), { recursive: true });
+		const owner = JSON.stringify({ pid: process.pid, token: "owner", startedAt: 1 });
+		fs.writeFileSync(lock, owner);
+		fs.utimesSync(lock, 1, 1);
+		await expect(store.withRecoveryLock(async () => true)).rejects.toMatchObject({ code: "LOCK_BUSY" });
+		expect(fs.readFileSync(lock, "utf8")).toBe(owner);
+		const timer = setTimeout(() => fs.unlinkSync(lock), 100);
+		try {
+			await expect(store.withRecoveryLock(async () => true)).resolves.toBe(true);
+		} finally { clearTimeout(timer); }
+	});
+
 	it("不覆盖读取后出现的同名空文件", async () => {
 		const { vault, store } = setup();
 		const before = await store.readNote("new.md");

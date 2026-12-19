@@ -30,8 +30,7 @@ import { serveAiNotes } from "./ai-note-mcp";
 
 declare const __AI_WRITER_VERSION__: string | undefined;
 const WRITER_VERSION = typeof __AI_WRITER_VERSION__ === "string" ? __AI_WRITER_VERSION__ : "";
-const LOCK_STALE_MS = 60_000;
-const RECOVERY_STALE_MS = 15_000;
+const LOCK_DELAYS_MS = [50, 100, 200, 400];
 const RENAME_RETRY_DELAYS_MS = [40, 80, 160, 320];
 
 interface LockHandle {
@@ -330,10 +329,19 @@ export class DiskStore implements AiNoteStore {
 
 	private async acquireLock(lockPath: string): Promise<LockHandle> {
 		await fs.mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
-		try { return await this.createLock(lockPath); }
-		catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			return this.reclaimLock(lockPath);
+		for (let attempt = 0; ; attempt++) {
+			try { return await this.createLock(lockPath); }
+			catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			}
+			if (await ownerExited(lockPath)) {
+				const reclaimed = await this.reclaimLock(lockPath);
+				if (reclaimed) return reclaimed;
+			}
+			if (attempt >= LOCK_DELAYS_MS.length) {
+				throw new AiNoteError("LOCK_BUSY", "文件锁仍被占用或无法核验所有权，请稍后重读", { retrySafe: true });
+			}
+			await sleep(LOCK_DELAYS_MS[attempt] + Math.floor(Math.random() * 16));
 		}
 	}
 
@@ -350,47 +358,38 @@ export class DiskStore implements AiNoteStore {
 		}
 	}
 
-	private async reclaimLock(lockPath: string): Promise<LockHandle> {
-		const busy = new AiNoteError("LOCK_BUSY", "此笔记有另一笔写入正在提交，请重新读取后重试", {
-			noteModified: false,
-			retrySafe: true,
-		});
-		const recoveryPath = `${lockPath}.recovery`;
-		await this.cleanupStaleRecoveryLock(recoveryPath);
-
-		const recoveryHandle = await fs.open(recoveryPath, "wx", 0o600).catch(() => { throw busy; });
-		try {
-			await recoveryHandle.writeFile(JSON.stringify({ pid: process.pid, startedAt: Date.now() }), "utf8");
-			const stale = await isLockStale(lockPath, LOCK_STALE_MS);
-			if (!stale) throw busy;
-			await fs.rm(lockPath, { force: true });
-			return await this.createLock(lockPath);
-		} finally {
-			await recoveryHandle.close().catch(() => undefined);
-			await fs.rm(recoveryPath, { force: true }).catch(() => undefined);
+	private async reclaimLock(lockPath: string): Promise<LockHandle | undefined> {
+		const recovery = lockPath + ".recovery";
+		if (await ownerExited(recovery)) {
+			// 多个进程发现同一把失效回收锁时，只有一个能重新核验并移除它。
+			const guard = await this.tryLock(recovery + ".guard");
+			if (!guard) return;
+			try { if (await ownerExited(recovery)) await fs.unlink(recovery); }
+			finally { await this.releaseLock(guard); }
 		}
+		const handle = await this.tryLock(recovery);
+		if (!handle) return;
+		try {
+			if (!await ownerExited(lockPath)) return;
+			await fs.unlink(lockPath);
+			return await this.tryLock(lockPath);
+		} finally { await this.releaseLock(handle); }
 	}
 
-	private async cleanupStaleRecoveryLock(recoveryPath: string): Promise<void> {
-		if (await isLockStale(recoveryPath, RECOVERY_STALE_MS)) {
-			await fs.rm(recoveryPath, { force: true }).catch(() => undefined);
+	private async tryLock(path: string) {
+		try { return await this.createLock(path); }
+		catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			return undefined;
 		}
 	}
 
 	private async releaseLock(lock: LockHandle): Promise<void> {
-		try { await lock.file.close(); } catch { /* ignore */ }
+		await lock.file.close().catch(() => undefined);
 		try {
 			const raw = await fs.readFile(lock.path, "utf8");
-			const parsed = JSON.parse(raw) as { token?: unknown };
-			if (parsed.token === lock.token) {
-				await fs.rm(lock.path, { force: true });
-			}
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-				// Best-effort cleanup if unreadable/legacy format
-				await fs.rm(lock.path, { force: true }).catch(() => undefined);
-			}
-		}
+			if (JSON.parse(raw)?.token === lock.token) await fs.unlink(lock.path);
+		} catch { /* 无法核验所有权时保留锁 */ }
 	}
 
 	private noteLockPath(target: string): string {
@@ -428,30 +427,13 @@ async function writeAndSyncTemp(temporary: string, content: string, mode: number
 	}
 }
 
-async function isLockStale(lockPath: string, staleMs: number): Promise<boolean> {
+async function ownerExited(path: string): Promise<boolean> {
 	try {
-		const stat = await fs.stat(lockPath);
-		const age = Date.now() - stat.mtimeMs;
-		if (age > staleMs) return true;
-		const raw = (await fs.readFile(lockPath, "utf8")).trim();
-		if (!raw) return age > 5000;
-		let pid: number | undefined;
-		let startedAt: number | undefined;
-		if (raw.startsWith("{")) {
-			const parsed = JSON.parse(raw) as { pid?: unknown; startedAt?: unknown };
-			if (typeof parsed.pid === "number") pid = parsed.pid;
-			if (typeof parsed.startedAt === "number") startedAt = parsed.startedAt;
-		} else {
-			const legacyPid = Number(raw);
-			if (Number.isSafeInteger(legacyPid)) pid = legacyPid;
-		}
-		if (startedAt !== undefined && Date.now() - startedAt > staleMs) return true;
-		if (pid !== undefined && Number.isSafeInteger(pid) && pid > 0) {
-			return !processExists(pid);
-		}
-		return age > 5000;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT";
+		const owner = JSON.parse(await fs.readFile(path, "utf8"));
+		const pid = typeof owner === "number" ? owner : owner?.pid;
+		return Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff && !processExists(pid);
+	} catch {
+		return false;
 	}
 }
 
