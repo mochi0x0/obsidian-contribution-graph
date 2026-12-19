@@ -63,6 +63,9 @@ function decodeResponse(body: string, endpoint: string, payload: Data): Data {
 	return result;
 }
 
+const READ_TIMEOUT_MS = 4000;
+const WRITE_TIMEOUT_MS = 15000;
+
 function callBridge(port: number, token: string, endpoint: string, payload: Data, write: boolean): Promise<Data> {
 	const body = Buffer.from(JSON.stringify(payload));
 	const start = Date.now();
@@ -77,7 +80,7 @@ function callBridge(port: number, token: string, endpoint: string, payload: Data
 			reject(transportError(code, reason, uncertain, { ...details(), ...extra }));
 			req.destroy();
 		};
-		const timer = setTimeout(() => fail("BRIDGE_TIMEOUT", "本地桥接超时"), 15000);
+		const timer = setTimeout(() => fail("BRIDGE_TIMEOUT", "本地桥接超时"), write ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS);
 		req.on("socket", socket => socket.once("connect", () => { connectedAt = Date.now(); }));
 		req.on("error", error => {
 			const code = (error as NodeJS.ErrnoException).code;

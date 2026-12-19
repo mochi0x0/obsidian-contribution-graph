@@ -1,4 +1,4 @@
-import { settleAiOperation } from "./aiOperationJournal";
+import { reviewInterrupted, settleAiOperation } from "./aiOperationJournal";
 import type * as Http from "http";
 import type * as Crypto from "crypto";
 import type { TFile, Vault } from "obsidian";
@@ -58,6 +58,7 @@ export class AiEditBridgeServer {
 	private port = 0;
 	private stopped = false;
 	private readonly pathQueues = new Map<string, Promise<void>>();
+	private readonly activeOperationIds = new Set<string>();
 	private readonly http: typeof Http;
 	private readonly crypto: typeof Crypto;
 	private readonly now: () => number;
@@ -182,6 +183,7 @@ export class AiEditBridgeServer {
 			throw new AiNoteError("INVALID_REQUEST", "请更新写入脚本并提供有效的操作编号", { retrySafe: false });
 		}
 		const root = this.options.spool.root;
+		this.activeOperationIds.add(operationId);
 		try {
 			const result = await execute();
 			const response = { ...result, operationId, commitState: result.noteStatus };
@@ -194,6 +196,8 @@ export class AiEditBridgeServer {
 				catch { /* 客户端收到明确拒绝后也会尝试保存回执 */ }
 			}
 			throw error;
+		} finally {
+			this.activeOperationIds.delete(operationId);
 		}
 	}
 
@@ -224,6 +228,9 @@ export class AiEditBridgeServer {
 		);
 		const permission = evaluateWritePermission(canonicalPath, policy, this.caseInsensitive);
 		const activeCheck = exists ? this.checkEditorState(canonicalPath, content) : { active: false };
+		const review = !slice.truncated
+			? reviewInterrupted(this.options.spool.root, canonicalPath, sha, this.activeOperationIds)
+			: undefined;
 		return {
 			ok: true,
 			path: canonicalPath,
@@ -241,6 +248,7 @@ export class AiEditBridgeServer {
 			trackedForStatistics: policy.enabled && isNoteInCollectionScope(canonicalPath, policy.trackedFolders, policy.trackedFiles, this.caseInsensitive),
 			activeInEditor: activeCheck.active,
 			...(activeCheck.reason ? { activeEditorReason: activeCheck.reason } : {}),
+			...(review ? { warnings: [review] } : {}),
 			channel: "obsidian-bridge",
 		};
 	}

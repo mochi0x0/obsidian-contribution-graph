@@ -93,6 +93,92 @@ describe("DiskStore & MCP hardening", () => {
 		}
 	});
 
+	it("在线桥接读超时缩短为 4 秒并带告警降级读盘，写超时后全量重读可解除 .pending", async () => {
+		const env = makeTempVault();
+		const note = "临床医学/超时恢复.md";
+		const file = path.join(env.vault, note);
+		const server = createServer((req, res) => {
+			req.resume();
+			if (req.url === "/read") {
+				vi.advanceTimersByTime(4500);
+				return;
+			}
+			res.writeHead(200);
+			res.end("ok");
+		});
+		try {
+			env.writePolicy();
+			fs.writeFileSync(file, "原文");
+			await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+			const port = (server.address() as { port: number }).port;
+			fs.writeFileSync(path.join(env.spool, "bridge.json"), JSON.stringify({
+				version: 1, safeWrites: true, protocolVersion: AI_BRIDGE_PROTOCOL_VERSION, port, token: crypto.randomUUID(),
+				pid: process.pid, vaultRoot: fs.realpathSync(env.vault), pluginVersion: "0.31.1", startedAt: Date.now(),
+			}));
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const input = { vault: env.vault, source: "codex", "spool-root": env.spool };
+			const readRes = await executeAiNoteCommand(input, "read_note", { path: note }) as any;
+			expect(readRes.channel).toBe("disk");
+			expect(readRes.warnings?.some((w: string) => w.includes("超时"))).toBe(true);
+		} finally {
+			vi.useRealTimers();
+			server.close();
+			env.cleanup();
+		}
+	});
+
+	it("桥接写失败遗留 .pending 后，在线全量重读可结清并恢复后续写入", async () => {
+		const env = makeTempVault();
+		const note = "临床医学/在线恢复.md";
+		const files = new Map([[note, "初版"]]);
+		let failWrite = true;
+		const fakeVault: any = {
+			getAbstractFileByPath: (p: string) => files.has(p) ? { path: p, extension: "md" } : null,
+			getMarkdownFiles: () => [...files.keys()].map(p => ({ path: p, extension: "md" })),
+			read: async (f: { path: string }) => files.get(f.path) ?? "",
+			process: async (f: { path: string }, fn: (s: string) => string) => {
+				if (failWrite) throw new Error("unexpected crash");
+				const next = fn(files.get(f.path) ?? "");
+				files.set(f.path, next);
+				return next;
+			},
+			create: async (p: string, data: string) => { files.set(p, data); return { path: p, extension: "md" }; },
+			createFolder: async () => {},
+		};
+		const spool = new AiEditSpool(fs, path, env.spool, fs.realpathSync(env.vault), crypto);
+		const bridge = new AiEditBridgeServer({
+			vault: fakeVault, spool, policy: () => env.policy, saveEvents: async () => undefined,
+			checkActiveEditor: () => ({ active: false }), pluginVersion: "0.31.1",
+		});
+		try {
+			env.writePolicy();
+			await bridge.start();
+			const input = { vault: env.vault, source: "codex", "spool-root": env.spool };
+			const before = sha256("初版");
+			await expect(executeAiNoteCommand(input, "patch_note", {
+				path: note, beforeSha256: before, edits: [{ oldText: "初版", newText: "改版" }],
+			})).rejects.toMatchObject({ commitState: "unknown" });
+			// 未重读前仍阻塞
+			await expect(executeAiNoteCommand(input, "patch_note", {
+				path: note, beforeSha256: before, edits: [{ oldText: "初版", newText: "改版" }],
+			})).rejects.toMatchObject({ code: "OPERATION_PENDING" });
+			// 在线全量重读后结清 .pending
+			const readRes = await executeAiNoteCommand(input, "read_note", { path: note }) as any;
+			expect(readRes.channel).toBe("obsidian-bridge");
+			expect(readRes.warnings?.some((w: string) => w.includes("已无在途操作"))).toBe(true);
+			// 恢复写入成功
+			failWrite = false;
+			const patched = await executeAiNoteCommand(input, "patch_note", {
+				path: note, beforeSha256: readRes.beforeSha256, edits: [{ oldText: "初版", newText: "改版" }],
+			}) as any;
+			expect(patched.noteStatus).toBe("committed");
+			expect(files.get(note)).toBe("改版");
+		} finally {
+			await bridge.stop();
+			env.cleanup();
+		}
+	});
+
 	it("宿主仍在运行时禁止禁用桥接后写盘，读取标明未知状态", async () => {
 		const env = makeTempVault();
 		const input = { vault: env.vault, source: "codex", "spool-root": env.spool, "no-bridge": true };

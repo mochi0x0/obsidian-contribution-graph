@@ -120,11 +120,19 @@ export async function runAiOperation<T>(root: string, request: AiOperationReques
 	return result;
 }
 
-// 只有旧写入进程和宿主均已退出、调用方重新读取全文时才解除隔离。不能据此推断旧请求成功或失败。
-export function reviewInterrupted(root: string, path: string, currentSha256: string) {
+// 离线时仅当旧写入进程已退出才解除隔离；在线桥接传入 activeOperationIds 时，仅当桥接侧已无该在途操作才结算为 reviewed。
+// 任何情况下都不能据此推断旧请求成功或失败。
+export function reviewInterrupted(root: string, path: string, currentSha256: string, activeOperationIds?: ReadonlySet<string>) {
 	const j = journal(root);
 	const pending = read<AiOperationRequest & { pid: number }>(j, j.pending(path));
 	if (!pending) return undefined;
+	if (activeOperationIds !== undefined) {
+		if (!activeOperationIds.has(pending.operationId)) {
+			settleAiOperation(root, pending.operationId, "reviewed", { currentSha256 });
+			return "上次写入结果未确认且桥接侧已无在途操作，已记录当前版本。请逐项核对正文，禁止直接重放旧操作。";
+		}
+		return "上次写入仍在桥接侧执行，暂停修改。请等待回执后再重新读取全文。";
+	}
 	if (Number.isSafeInteger(pending.pid) && pending.pid > 0) {
 		try { process.kill(pending.pid, 0); }
 		catch (error) {
