@@ -1,6 +1,6 @@
 {
 	"name": "obsidian-contribution-graph-local",
-	"version": "0.30.3",
+	"version": "0.31.0",
 	"description": "Local Obsidian heatmap and character edit activity tracker.",
 	"main": "main.ts",
 	"scripts": {
