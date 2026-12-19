@@ -131,6 +131,34 @@ describe("AI write policy & guards", () => {
 		expect(evaluateWritePermission("homepage.md", basePolicy, true)).toEqual({ allowed: true });
 	});
 
+	it("补丁同时报告丢失的重复嵌入和块 ID，明确确认才允许删除", async () => {
+		const store = new MemoryStore();
+		const path = "Notes/heart.md";
+		const original = "> ![[a.png|200]]\n> ![[a.png]]\n正文 ^ref";
+		store.content.set(path, original);
+		const request = { path, beforeSha256: (await store.readNote(path)).digest,
+			edits: [{ oldText: original, newText: "> ![[a.png|300]]\n正文" }] };
+		await expect(writer(store).patch(request)).rejects.toMatchObject({
+			code: "STRUCTURE_GUARD_BLOCKED", details: { lostEmbedCount: 1, lostBlockIds: ["^ref"] },
+		});
+		expect(store.content.get(path)).toBe(original);
+		await writer(store).patch({ ...request, confirmDestructive: true });
+		expect(store.content.get(path)).toBe(request.edits[0].newText);
+	});
+
+	it("忽略代码和转义示例，允许图片宽度或说明变化，拒绝将实际嵌入藏入代码", async () => {
+		const store = new MemoryStore();
+		const path = "Notes/heart.md";
+		const original = ["![[a.png|200]]", "![旧](a(b).png)", "> ~~~md", "> ![[图]]", "> 示例 ^id", "> ~~~",
+			"`` ![[inline]] ``", "\\![[示例]]"].join("\n");
+		store.content.set(path, original);
+		const content = "![新](a(b).png)\n![[a.png|500]]";
+		const result = await writer(store).write({ path, content, beforeSha256: (await store.readNote(path)).digest });
+		await expect(writer(store).patch({ path, beforeSha256: result.afterSha256,
+			edits: [{ oldText: content, newText: "~~~\n" + content + "\n~~~" }] }))
+			.rejects.toMatchObject({ code: "STRUCTURE_GUARD_BLOCKED", details: { lostEmbedCount: 2 } });
+	});
+
 	it("blocks destructive full-file writes that drop frontmatter, embeds, block IDs, or large content", async () => {
 		const store = new MemoryStore();
 		const original = [

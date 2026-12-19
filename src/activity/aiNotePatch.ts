@@ -144,25 +144,7 @@ export function verifyNoteIntegrity(
 		);
 	}
 
-	// 2. Full-file write protection against accidental loss of embeds/block IDs
-	if (options.operation === "write" && !options.confirmDestructive) {
-		const lostEmbeds = diffMarkerCounts(extractEmbeds(before), extractEmbeds(after));
-		if (lostEmbeds.length > 0) {
-			throw new AiNoteError(
-				"STRUCTURE_GUARD_BLOCKED",
-				`整篇写入丢失了 ${lostEmbeds.length} 个原有图片或附件嵌入（例如 ${lostEmbeds[0]}）；建议改用 patch_note 局部修改，或确认无误后传入 confirmDestructive: true`,
-				{ details: { reason: "dropped-embeds", lostCount: lostEmbeds.length, samples: lostEmbeds.slice(0, 5) } },
-			);
-		}
-		const lostBlockIds = diffMarkerCounts(extractBlockIds(before), extractBlockIds(after));
-		if (lostBlockIds.length > 0) {
-			throw new AiNoteError(
-				"STRUCTURE_GUARD_BLOCKED",
-				`整篇写入丢失了 ${lostBlockIds.length} 个原有块引用 ID（例如 ${lostBlockIds[0]}）；建议改用 patch_note 局部修改，或确认无误后传入 confirmDestructive: true`,
-				{ details: { reason: "dropped-block-ids", lostCount: lostBlockIds.length, samples: lostBlockIds.slice(0, 5) } },
-			);
-		}
-	}
+	if (!options.confirmDestructive) checkMarkers(before, after);
 
 	// 3. Large deletion guard
 	const ratio = options.writePolicy?.destructiveDeletionRatio ?? DEFAULT_DESTRUCTIVE_DELETION_RATIO;
@@ -188,24 +170,76 @@ function inspectFrontmatter(content: string): "none" | "valid" | "unclosed" {
 	return /^(?:---|\.\.\.)[ \t]*(?:\n|$)/m.test(rest) ? "valid" : "unclosed";
 }
 
-function extractEmbeds(content: string): string[] {
-	const embeds: string[] = [];
-	const pattern = /!\[\[[^\]]+\]\]|!\[[^\]]*\]\([^)]+\)/g;
-	let match: RegExpExecArray | null;
-	while ((match = pattern.exec(content)) !== null) {
-		embeds.push(match[0]);
+function checkMarkers(before: string, after: string): void {
+	const original = scanMarkers(before);
+	const updated = scanMarkers(after);
+	if (updated.unclosed && !original.unclosed) {
+		throw new AiNoteError("STRUCTURE_GUARD_BLOCKED", "修改后存在未闭合的代码围栏，请检查正文", { retrySafe: false });
 	}
-	return embeds;
+	const embeds = diffMarkerCounts(original.embeds, updated.embeds);
+	const ids = diffMarkerCounts(original.ids, updated.ids);
+	if (!embeds.length && !ids.length) return;
+	throw new AiNoteError("STRUCTURE_GUARD_BLOCKED",
+		"本次修改移除 " + embeds.length + " 个嵌入和 " + ids.length + " 个块 ID。请保留原结构，仅在明确确认删除后使用 confirmDestructive。", {
+			retrySafe: false,
+			details: {
+				lostEmbedCount: embeds.length, lostEmbeds: embeds.slice(0, 5),
+				lostBlockIdCount: ids.length, lostBlockIds: ids.slice(0, 5),
+			},
+		});
 }
 
-function extractBlockIds(content: string): string[] {
-	const ids: string[] = [];
-	const pattern = /(?:^|\s)(\^[A-Za-z0-9-]+)[ \t]*$/gm;
-	let match: RegExpExecArray | null;
-	while ((match = pattern.exec(content)) !== null) {
-		ids.push(match[1]);
+function scanMarkers(text: string) {
+	const embeds: string[] = [], ids: string[] = [];
+	const lines = text.split("\n");
+	let fence: { char: string; size: number; depth: number; start: number } | undefined;
+	for (let i = 0; i < lines.length; i++) {
+		const prefix = /^(?:[ \t]*>[ \t]?)+/.exec(lines[i])?.[0] ?? "";
+		const depth = prefix.split(">").length - 1;
+		const line = lines[i].slice(prefix.length);
+		if (fence && depth < fence.depth) fence = undefined;
+		const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+		if (fence) {
+			if (match && depth === fence.depth && match[1][0] === fence.char &&
+				match[1].length >= fence.size && !match[2].trim()) fence = undefined;
+		} else if (match && (match[1][0] !== "`" || !match[2].includes("`"))) {
+			fence = { char: match[1][0], size: match[1].length, depth, start: i };
+		} else {
+			scanLine(line, embeds, ids);
+		}
 	}
-	return ids;
+	// 围栏未闭合时保守保留后续标记，避免下次修改漏检。
+	if (fence) for (let i = fence.start + 1; i < lines.length; i++) scanLine(lines[i], embeds, ids);
+	return { embeds, ids, unclosed: !!fence };
+}
+
+function scanLine(line: string, embeds: string[], ids: string[]) {
+	const visible = line.replace(/\\[\\!`^]|(`+)(?!`).*?(?<!`)\1(?!`)/g, " ");
+	const id = /(?:^|\s)(\^[A-Za-z0-9-]+)[ \t]*$/.exec(visible);
+	if (id) ids.push(id[1]);
+	const image = /!\[\[([^\]]+)\]\]|!\[(?:\\.|[^\]\\])*\]\(/g;
+	let match: RegExpExecArray | null;
+	while ((match = image.exec(visible))) {
+		if (match[1]) {
+			embeds.push("![[" + match[1].split("|")[0].trim() + "]]");
+			continue;
+		}
+		const end = closingParen(visible, image.lastIndex);
+		if (end < 0) continue;
+		const target = visible.slice(image.lastIndex, end).trim().replace(/\s+(?:"[^"]*"|'[^']*')$/, "");
+		if (target) embeds.push("![](" + target + ")");
+		image.lastIndex = end + 1;
+	}
+}
+
+function closingParen(line: string, start: number): number {
+	let depth = 1;
+	for (let i = start; i < line.length; i++) {
+		if (line[i] === "\\") i++;
+		else if (line[i] === "(") depth++;
+		else if (line[i] === ")" && --depth === 0) return i;
+	}
+	return -1;
 }
 
 function diffMarkerCounts(before: readonly string[], after: readonly string[]): string[] {
